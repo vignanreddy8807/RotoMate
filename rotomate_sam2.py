@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from PySide6.QtCore import Qt, QObject, Signal, QThread, QTimer
+from PySide6.QtCore import Qt, QObject, Signal, QThread
 from PySide6.QtGui import QImage, QPixmap, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog, QInputDialog,
     QHBoxLayout, QVBoxLayout, QMessageBox, QSlider, QProgressBar, QComboBox)
@@ -53,7 +53,32 @@ def probe_frame_rate(video_path, fallback_fps):
     return average
 
 
-def publish_completed_export(handoff, output_path, fps):
+EXPORT_FORMATS = {
+    "mov": {"name": "ProRes 4444 MOV (transparent)", "alpha_codec": "ProRes 4444"},
+    "webm": {"name": "VP9 WebM (transparent)", "alpha_codec": "VP9 alpha"},
+    "mp4": {"name": "H.264 MP4 (black background)", "alpha_codec": "none (opaque MP4)"},
+}
+
+QUALITY_PRESETS = {
+    "Faster": {"prores_bits": "4000", "vp9_crf": "30", "vp9_speed": "6", "x264_crf": "23", "x264_preset": "ultrafast"},
+    "Balanced": {"prores_bits": "8000", "vp9_crf": "24", "vp9_speed": "4", "x264_crf": "18", "x264_preset": "veryfast"},
+    "Highest quality": {"prores_bits": "12000", "vp9_crf": "18", "vp9_speed": "2", "x264_crf": "17", "x264_preset": "slow"},
+}
+
+
+def has_usable_h264_videotoolbox(ffmpeg):
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+             "color=c=black:s=16x16:r=1", "-frames:v", "1", "-c:v", "h264_videotoolbox",
+             "-f", "null", "-"], capture_output=True, timeout=8,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def publish_completed_export(handoff, output_path, fps, export_format):
     output = Path(output_path).resolve()
     record = {
         "schema_version": 1,
@@ -65,7 +90,8 @@ def publish_completed_export(handoff, output_path, fps):
         "source_end_frame_inclusive": handoff.get("source_end_frame_inclusive"),
         "source_frame_count": handoff.get("source_frame_count"),
         "frame_rate": str(fps),
-        "alpha_codec": "ProRes 4444",
+        "export_format": export_format,
+        "alpha_codec": EXPORT_FORMATS[export_format]["alpha_codec"],
         "output_path": str(output),
     }
     manifest = output.with_suffix(".rotomate.json")
@@ -172,12 +198,13 @@ class Worker(QObject):
     failed = Signal(str)
     cancelled = Signal()
     def __init__(self, video_path, out_path, range_start, range_end, seed_frame, positive, negative,
-                 corrections, preview_seconds, fps, fps_fraction):
+                 corrections, preview_seconds, fps, fps_fraction, export_format="mov", quality="Balanced"):
         super().__init__()
         self.video_path=video_path; self.out_path=out_path
         self.range_start=int(range_start); self.range_end=int(range_end); self.seed_frame=int(seed_frame)
         self.positive=positive; self.negative=negative; self.corrections=corrections
         self.preview_seconds=preview_seconds; self.fps=fps; self.fps_fraction=fps_fraction
+        self.export_format=export_format; self.quality=quality
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -192,15 +219,14 @@ class Worker(QObject):
         partial_output = None
         try:
             self.check_cancelled()
-            sys.path.insert(0, str(SAM2_REPO))
-            from sam2.build_sam import build_sam2_video_predictor
-            device = get_device()
             if not SAM2_REPO.exists():
                 raise RuntimeError(f"SAM 2 source folder not found: {SAM2_REPO}\nRun setup_macos.sh first.")
             if not CHECKPOINT.exists():
                 raise RuntimeError(f"SAM 2 checkpoint not found: {CHECKPOINT}\nRun setup_macos.sh first.")
             # Put official SAM 2 repo first on import path to ensure its config directory resolves.
             sys.path.insert(0, str(SAM2_REPO))
+            from sam2.build_sam import build_sam2_video_predictor
+            device = get_device()
             from hydra import initialize_config_dir
             from hydra.core.global_hydra import GlobalHydra
             if GlobalHydra.instance().is_initialized():
@@ -277,37 +303,83 @@ class Worker(QObject):
             if mask_count != nframes:
                 missing = nframes-mask_count
                 raise RuntimeError(f"SAM 2 returned no mask for {missing} frame(s) in the selected range.")
-            # Encode transparent RGBA PNG sequence, then ProRes 4444 alpha MOV.
+            # Stream source pixels and tracked alpha directly to FFmpeg. This avoids
+            # writing and rereading a large intermediate PNG sequence.
             cap = cv2.VideoCapture(self.video_path); cap.set(cv2.CAP_PROP_POS_FRAMES, self.range_start)
-            png_dir = temp_root / "rgba"; png_dir.mkdir()
+            first_ok, first_frame = cap.read()
+            if not first_ok:
+                cap.release()
+                raise RuntimeError("Could not read the first frame for export.")
+            height, width = first_frame.shape[:2]
+            cap.set(cv2.CAP_PROP_POS_FRAMES, self.range_start)
             written_frames = 0
-            for i in range(nframes):
-                self.check_cancelled()
-                ok, frame = cap.read()
-                if not ok: break
-                mask = np.load(masks_dir / f"{i:06d}.npy", allow_pickle=False)
-                mask = np.squeeze(mask)
-                if mask.dtype != np.uint8:
-                    mask = (mask > 0).astype(np.uint8)*255
-                if mask.max() <= 1: mask = mask*255
-                alpha = cv2.resize(mask, (frame.shape[1],frame.shape[0]), interpolation=cv2.INTER_NEAREST)
-                rgba = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA); rgba[:,:,3] = alpha
-                if not cv2.imwrite(str(png_dir/f"frame_{i:06d}.png"), rgba):
-                    raise RuntimeError(f"Could not write transparent frame {i+1}/{nframes}.")
-                written_frames += 1
-                if i % 10 == 0: self.progress.emit(85+int(10*i/max(1,nframes)), f"Writing transparent frames {i+1}/{nframes}…")
-            cap.release()
-            if written_frames != nframes:
-                raise RuntimeError(f"Expected {nframes} output frames, decoded {written_frames} during alpha export.")
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg: raise RuntimeError("FFmpeg was not found. Install with `brew install ffmpeg` and restart RotoMate.")
             Path(self.out_path).parent.mkdir(parents=True, exist_ok=True)
             if Path(self.out_path).exists():
                 raise RuntimeError(f"The output file already exists; choose a new name to protect it:\n{self.out_path}")
-            partial_output = Path(self.out_path).with_name("." + Path(self.out_path).stem + "." + uuid.uuid4().hex + ".mov")
-            cmd=[ffmpeg,"-n","-framerate",str(self.fps_fraction),"-i",str(png_dir/"frame_%06d.png"),"-c:v","prores_ks","-profile:v","4","-pix_fmt","yuva444p10le",str(partial_output)]
+            output_path = Path(self.out_path)
+            partial_output = output_path.with_name("." + output_path.stem + "." + uuid.uuid4().hex + output_path.suffix)
+            cmd=[ffmpeg,"-hide_banner","-loglevel","error","-y","-f","rawvideo","-pixel_format","bgra",
+                 "-video_size",f"{width}x{height}","-framerate",str(self.fps_fraction),"-i","pipe:0","-an"]
+            quality = QUALITY_PRESETS[self.quality]
+            if self.export_format == "mov":
+                cmd += ["-c:v","prores_ks","-profile:v","4","-bits_per_mb",quality["prores_bits"],
+                        "-vendor","apl0","-pix_fmt","yuva444p10le"]
+            elif self.export_format == "webm":
+                cmd += ["-c:v","libvpx-vp9","-deadline","good","-cpu-used",quality["vp9_speed"],
+                        "-row-mt","1","-threads","0","-crf",quality["vp9_crf"],"-b:v","0",
+                        "-auto-alt-ref","0","-pix_fmt","yuva420p"]
+            elif self.export_format == "mp4":
+                if has_usable_h264_videotoolbox(ffmpeg):
+                    cmd += ["-c:v","h264_videotoolbox","-allow_sw","1","-b:v","16M"]
+                else:
+                    cmd += ["-c:v","libx264","-preset",quality["x264_preset"],"-crf",quality["x264_crf"]]
+                cmd += ["-pix_fmt","yuv420p","-movflags","+faststart"]
+            else:
+                cap.release()
+                raise RuntimeError(f"Unsupported export format: {self.export_format}")
+            cmd.append(str(partial_output))
             with tempfile.TemporaryFile(mode="w+b") as log:
-                process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+                process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+                try:
+                    for i in range(nframes):
+                        self.check_cancelled()
+                        ok, frame = cap.read()
+                        if not ok: break
+                        mask = np.load(masks_dir / f"{i:06d}.npy", allow_pickle=False)
+                        mask = np.squeeze(mask)
+                        if mask.dtype != np.uint8:
+                            mask = (mask > 0).astype(np.uint8)*255
+                        if mask.max() <= 1: mask = mask*255
+                        alpha = cv2.resize(mask, (width,height), interpolation=cv2.INTER_NEAREST)
+                        bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+                        bgra[:,:,3] = alpha
+                        if self.export_format == "mp4":
+                            # H.264 has no alpha channel, so composite onto black.
+                            bgra[:,:,:3] = (bgra[:,:,:3].astype(np.uint16) * alpha[:,:,None] // 255).astype(np.uint8)
+                        process.stdin.write(bgra.tobytes())
+                        written_frames += 1
+                        if i % 5 == 0:
+                            self.progress.emit(85+int(14*i/max(1,nframes)), f"Encoding {self.export_format.upper()} {i+1}/{nframes}…")
+                    process.stdin.close()
+                except BrokenPipeError as exc:
+                    if process.poll() is None:
+                        process.wait()
+                    log.seek(0)
+                    detail = log.read().decode(errors="replace")[-3000:]
+                    raise RuntimeError("FFmpeg stopped while receiving export frames:\n" + detail) from exc
+                except BaseException:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait()
+                    raise
+                finally:
+                    cap.release()
+                if written_frames != nframes:
+                    process.terminate() if process.poll() is None else None
+                    process.wait()
+                    raise RuntimeError(f"Expected {nframes} output frames, decoded {written_frames} during export.")
                 while process.poll() is None:
                     if self.cancel_event.wait(0.2):
                         process.terminate()
@@ -372,26 +444,6 @@ class RotoMate(QMainWindow):
         self._build_ui()
         if self.handoff:
             self.open_handoff()
-        self.handoff_file=Path.home()/"Movies"/"RotoMate"/"Handoffs"/"selected-clip.json"
-        self.handoff_stamp=self._handoff_stamp()
-        self.handoff_timer=QTimer(self)
-        self.handoff_timer.timeout.connect(self._check_handoff)
-        self.handoff_timer.start(1000)
-
-    def _handoff_stamp(self):
-        try:
-            stat=self.handoff_file.stat()
-            return (stat.st_mtime_ns,stat.st_size)
-        except OSError:
-            return None
-
-    def _check_handoff(self):
-        stamp=self._handoff_stamp()
-        if stamp and stamp != self.handoff_stamp and not self.busy:
-            self.handoff_stamp=stamp
-            self.load_resolve_clip()
-            self.raise_()
-            self.activateWindow()
 
     def _build_ui(self):
         root=QWidget(); self.setCentralWidget(root); main=QVBoxLayout(root); bar=QHBoxLayout()
@@ -409,16 +461,17 @@ class RotoMate(QMainWindow):
                          ("Save Correction",self.save_correction),("AI Track + Export",self.export),
                          ("Reset Points",self.reset_points),("Toggle Overlay",self.toggle_overlay)]:
             b=QPushButton(label); b.clicked.connect(fn); bar.addWidget(b)
-        resolve_bar=QHBoxLayout()
-        paste_button=QPushButton("Load Resolve Clip")
-        paste_button.clicked.connect(self.load_resolve_clip)
-        resolve_bar.addWidget(paste_button)
-        resolve_bar.addStretch()
+        bar.addWidget(QLabel("Quality"))
+        self.quality_combo=QComboBox()
+        self.quality_combo.addItems(list(QUALITY_PRESETS))
+        self.quality_combo.setCurrentText("Balanced")
+        self.quality_combo.setToolTip("Faster uses smaller files and quicker encoding; Highest quality uses more processing and storage.")
+        bar.addWidget(self.quality_combo)
         self.cancel_button=QPushButton("Cancel task")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_task)
         bar.addWidget(self.cancel_button)
-        main.addLayout(bar); main.addLayout(resolve_bar); self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); main.addWidget(self.canvas,stretch=1)
+        main.addLayout(bar); self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); main.addWidget(self.canvas,stretch=1)
         row=QHBoxLayout(); self.frame_label=QLabel("Frame: —"); self.slider=QSlider(Qt.Orientation.Horizontal)
         self.slider.setMinimum(0); self.slider.setMaximum(0); self.slider.valueChanged.connect(self.seek)
         row.addWidget(self.frame_label); row.addWidget(self.slider,stretch=1); main.addLayout(row)
@@ -490,24 +543,6 @@ class RotoMate(QMainWindow):
         self.clip_source_in=0;self.clip_source_out=None
         self.load_video(p)
 
-    def load_resolve_clip(self):
-        if self.busy:
-            return
-        try:
-            handoff_path=self.handoff_file
-            data=json.loads(handoff_path.read_text(encoding="utf-8"))
-            if data.get("error"):
-                raise ValueError(data["error"])
-            if not isinstance(data,dict) or not Path(data["media_path"]).is_file():
-                raise ValueError("The source file cannot be found. Relink it in Resolve first.")
-            if self.frame is not None and (self.positive or self.negative or self.corrections):
-                if QMessageBox.question(self,"Open Resolve clip","Replace the current clip and its unsaved corrections?") != QMessageBox.StandardButton.Yes:
-                    return
-            self.handoff=data
-            self.open_handoff()
-        except (KeyError,ValueError,TypeError,OSError) as exc:
-            QMessageBox.warning(self,"Resolve clip",str(exc))
-
     def open_handoff(self):
         try:
             data=self.handoff
@@ -518,8 +553,7 @@ class RotoMate(QMainWindow):
             self.clip_source_out=int(data["source_end_frame_inclusive"])
             if self.clip_source_out-self.clip_source_in+1 != int(data["source_frame_count"]):
                 raise RuntimeError("The Resolve handoff frame count does not match its source in/out range.")
-            stem=Path(data["media_path"]).stem
-            self.default_output_path=data.get("default_output_path") or str(Path.home()/"Movies"/"RotoMate"/"Exports"/(stem+"_RotoMate.mov"))
+            self.default_output_path=data.get("default_output_path")
             self.load_video(data["media_path"])
         except Exception as e:
             QMessageBox.critical(self,"Resolve handoff failed",str(e))
@@ -660,14 +694,24 @@ class RotoMate(QMainWindow):
         if not self.handoff and seconds > 0:
             range_end=min(range_end,range_start+max(1,int(seconds*self.source_fps))-1)
         suggested=str(self.default_output_path or "rotomate_sam2_preview.mov")
-        out,_=QFileDialog.getSaveFileName(self,"Export transparent ProRes 4444 MOV",suggested,"QuickTime video (*.mov)")
+        filters="ProRes 4444 MOV — transparent (*.mov);;VP9 WebM — transparent (*.webm);;H.264 MP4 — black background (*.mp4)"
+        out, selected_filter=QFileDialog.getSaveFileName(self,"Choose export format and destination",suggested,filters)
         if not out:return
-        if not out.lower().endswith(".mov"):out+=".mov"
+        selected_suffix={"ProRes 4444 MOV — transparent (*.mov)":".mov",
+                         "VP9 WebM — transparent (*.webm)":".webm",
+                         "H.264 MP4 — black background (*.mp4)":".mp4"}.get(selected_filter,".mov")
+        if not Path(out).suffix:
+            out += selected_suffix
+        export_format=Path(out).suffix.lower().lstrip(".")
+        if export_format not in EXPORT_FORMATS:
+            QMessageBox.warning(self,"Unsupported export format","Choose MOV, WebM, or MP4 in the Save dialog.")
+            return
         fps=self.source_fps or (self.cap.get(cv2.CAP_PROP_FPS) if self.cap else 24.0)
         if not fps or fps<=0:fps=24.0
         self.progress.setValue(0)
         worker=Worker(self.path,out,range_start,range_end,self.index,self.positive[:],self.negative[:],
-            {k:(v["positive"],v["negative"]) for k,v in self.corrections.items()},0,fps,self.source_fps_fraction or Fraction(fps).limit_denominator(100000))
+            {k:(v["positive"],v["negative"]) for k,v in self.corrections.items()},0,fps,
+            self.source_fps_fraction or Fraction(fps).limit_denominator(100000),export_format,self.quality_combo.currentText())
         worker.progress.connect(self.on_progress)
         worker.done.connect(self.on_done)
         worker.cancelled.connect(self.on_cancelled)
@@ -688,11 +732,13 @@ class RotoMate(QMainWindow):
         self.progress.setValue(100);self.status.setText("Export complete.")
         try:
             if self.handoff:
-                manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction)
-                detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export in Resolve.\n\nExport record: {manifest}"
+                export_format=Path(path).suffix.lower().lstrip(".")
+                manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction,export_format)
+                detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export to add it to Resolve's Media Pool. The timeline will stay unchanged.\n\nExport record: {manifest}"
             else:
                 detail="\n\nInspect the output before using it in a final edit."
-            QMessageBox.information(self,"Export complete",f"Saved transparent ProRes 4444 MOV:\n{path}{detail}")
+            format_name=EXPORT_FORMATS[Path(path).suffix.lower().lstrip(".")]["name"]
+            QMessageBox.information(self,"Export complete",f"Saved {format_name}:\n{path}{detail}")
         except Exception as e:
             QMessageBox.critical(self,"Export record failed",f"The movie rendered, but Resolve's import handoff could not be written:\n{e}\n\nYou can still import the movie manually:\n{path}")
     def on_failed(self,msg):
@@ -719,13 +765,9 @@ def main():
     app.setApplicationName("RotoMate")
     app.setApplicationVersion("1.0.0")
     try:
-        selected=Path.home()/"Movies"/"RotoMate"/"Handoffs"/"selected-clip.json"
-        handoff_file=Path(args.handoff) if args.handoff else (selected if selected.is_file() else None)
-        handoff=json.loads(handoff_file.read_text(encoding="utf-8")) if handoff_file else None
+        handoff=json.loads(Path(args.handoff).read_text(encoding="utf-8")) if args.handoff else None
         if handoff is not None and not isinstance(handoff, dict):
             raise ValueError("The handoff must contain a JSON object.")
-        if handoff and handoff.get("error"):
-            raise ValueError(handoff["error"])
     except (OSError, ValueError) as exc:
         QMessageBox.critical(None, "Cannot open Resolve handoff", str(exc))
         return 1

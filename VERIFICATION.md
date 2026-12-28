@@ -1,33 +1,24 @@
-# RotoMate verification report
+# RotoMate 1.1 verification
 
-## Result
+Checked on macOS on 2026-12-28.
 
-Core integration checks passed on macOS with DaVinci Resolve 21.2.2. The scripts ran inside the live Resolve Lua runtime, but Resolve did not show either new script in Workspace > Scripts after restart.
+## Passed
 
-| Check | Result |
-| --- | --- |
-| Resolve clip handoff | Passed. The installed script wrote a 48-frame, 24 fps timeline selection with source frames 0–47. |
-| Media Pool import | Passed. The live importer added the rendered test movie. |
-| Duplicate import | Passed. A second run detected the existing movie. |
-| SAM 2 inference and export | Passed. Real CPU tracking produced a 48-frame ProRes 4444 alpha movie. The updated pipeline also passed a three-frame render after the connected-component fix. |
-| Preview and undo | Passed through the Qt event loop. |
-| Cancellation | Passed. No output was left after cancellation before processing. |
-| Automatic handoff pickup | Passed through the Qt event loop using a generated 48-frame clip. The app was also launched with the live Resolve handoff. |
-| Resolve Scripts menu visibility | Failed. Passed after installing to the system-wide Utility folder. Resolve listed both actions after restart, the selected-clip action wrote a live 48-frame handoff, and the import action added a fresh test movie to the Media Pool. |
-| Frame-range logic | Passed the Resolve Lua tests, including inclusive and exclusive source out points. |
-| Connected components | Passed 8-connected component and hole-filling tests. |
+- Real SAM 2 tracking and export of a three-frame synthetic clip to ProRes 4444 MOV with alpha.
+- Real SAM 2 tracking and export to VP9 WebM with the WebM alpha flag.
+- Real SAM 2 tracking and export to H.264 MP4, with the matte composited onto black.
+- Faster, Balanced, and Highest quality encoder settings are wired to the export UI.
+- Export frames stream directly to FFmpeg instead of writing a full PNG sequence first.
+- Qt mask preview and undo smoke check.
+- Cancellation smoke check; no output file remains after cancelling before processing.
+- Resolve selection and handoff JSON checks.
+- Python and installer shell syntax checks.
+- Previous live Resolve checks confirmed menu visibility, selected-clip handoff and Media Pool import on this Mac.
 
-## Changes made
+## Notes
 
-The Resolve scripts now use the Fusion file API available in the live Lua runtime. The importer handles Resolve's extra table metadata. RotoMate watches for new clip handoffs while running and loads them automatically. The app also provides a Load Resolve Clip button. The CPU/MPS connected-component fallback uses OpenCV.
-
-## Usage and scope
-
-Run setup and the Resolve installer from the extracted package, restart Resolve, and open RotoMate once. Select the clip or place the playhead over it, then use the RotoMate Selected Clip script. After export, use RotoMate Import Latest Export to add the result to the Media Pool. Timeline placement remains manual.
-
-Resolve scans the system-wide Fusion Scripts folder on this Mac. It did not list the copies installed in the user-level folder. The installer now writes to the system-wide Utility folder and requests administrator permission. After restart, both menu actions appeared and were exercised in the live Resolve project. The running-app handoff watcher was tested separately through the Qt event loop. Retimed, compound, multicam and variable-frame-rate footage can require a constant-frame-rate source copy. Synthetic tests do not establish matte quality on every real shot.
-
-## Test files
-
-- [Alpha movie](live-handoff-test/RotoMate-live-roundtrip.mov)
-- [Export manifest](live-handoff-test/RotoMate-live-roundtrip.rotomate.json)
+- ProRes 4444 MOV is the recommended format for DaVinci Resolve compositing. MP4 is opaque and uses a black background. WebM retains alpha for compatible editors and players.
+- H.264 uses Apple's VideoToolbox encoder when a short capability check succeeds, and falls back to FFmpeg's x264 encoder when it does not.
+- The new one-command installer was syntax-checked, but not run end-to-end here because it installs system-wide Resolve menu scripts and asks for administrator access. It installs the app under `~/Applications/RotoMate` and prepares the model and Python environment.
+- The format checks use short synthetic clips. They do not measure matte quality on all real footage or guarantee WebM import support in every Resolve build.
+- SAM 2 emitted its documented warning that optional connected-component post-processing was unavailable in this environment; tracking and exports still completed.
