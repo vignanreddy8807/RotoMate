@@ -1,8 +1,6 @@
-# RotoMate 1.1
+# RotoMate 1.2
 
-[Download the complete RotoMate package](RotoMate-source.zip) for the Mac app, one-command installer, Resolve integration, and setup files.
-
-RotoMate is a macOS video rotoscoping application for standalone clips and DaVinci Resolve. Mark a subject with foreground and background points, preview the mask, track it through a clip, and export ProRes 4444 MOV or VP9 WebM with alpha, or H.264 MP4 with a black background.
+RotoMate is a macOS video rotoscoping application for standalone clips and DaVinci Resolve. Mark a subject with a bounding box and foreground/background points, preview the mask, track it through a clip, and export ProRes 4444 MOV or VP9 WebM with alpha, or H.264 MP4 with a black background.
 
 ## Install
 
@@ -18,10 +16,11 @@ If the app launcher needs rebuilding, run `./build_macos_app.sh` with Apple's co
 
 1. Select one normal-speed video clip in a timeline.
 2. Choose **Workspace → Scripts → Utility → RotoMate Selected Clip**.
-3. Left-click the subject to add green foreground points. Right-click unwanted areas to add red background points.
+3. Turn on **Draw subject box** and drag a rectangle around the subject for a strong initial selection. You can combine the box with green foreground points and red background points to include or exclude details.
 4. Choose **Create / Update AI Mask** to preview the result. Add points and update as needed. Move to other frames to create corrections. Use Undo to reverse edits.
-5. Choose an export quality and click **AI Track + Export**. Select MOV, WebM, or MP4 in the Save dialog. You can cancel an active export.
-6. In Resolve choose **Workspace → Scripts → Utility → RotoMate Import Latest Export**. Place the imported clip above the source and align its start. The importer leaves the timeline unchanged.
+5. Optionally choose **Matte cleanup** to fill tiny holes or remove small specks, and set **Edge feather** from 0 to 8 pixels. Start around 2–4 px; higher values soften more and can blur fine hair or fabric. The preview updates while you adjust these controls. Preserve detail and zero feather keep the AI mask unchanged.
+6. Choose an export quality and click **AI Track + Export**. Select MOV, WebM, or MP4 in the Save dialog. You can cancel an active export.
+7. In Resolve choose **Workspace → Scripts → Utility → RotoMate Import Latest Export**. Place the imported clip above the source and align its start. The importer leaves the timeline unchanged.
 
 ## Standalone use
 
@@ -33,7 +32,7 @@ Use constant-frame-rate footage with a stable source-to-timeline mapping. Retime
 
 ## Verification
 
-Three-frame real SAM 2 smoke exports passed for ProRes 4444 MOV, VP9 WebM with alpha, and H.264 MP4. The Resolve handoff and Media Pool import were exercised separately on this Mac. See [VERIFICATION.md](VERIFICATION.md) for the exact scope and limitations.
+Three-frame SAM 2 smoke exports passed for point and box prompts across ProRes 4444 MOV, VP9 WebM with alpha, and H.264 MP4. Highest quality ProRes, matte cleanup, preview updates, and undo passed checks. A short box-guided real-footage export also passed; see [VERIFICATION.md](VERIFICATION.md) for measured scope and limits.
 
 Run the checks after setup.
 

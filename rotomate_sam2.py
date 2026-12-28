@@ -7,7 +7,7 @@ import torch
 from PySide6.QtCore import Qt, QObject, Signal, QThread
 from PySide6.QtGui import QImage, QPixmap, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog, QInputDialog,
-    QHBoxLayout, QVBoxLayout, QMessageBox, QSlider, QProgressBar, QComboBox)
+    QHBoxLayout, QVBoxLayout, QMessageBox, QSlider, QProgressBar, QComboBox, QSpinBox, QCheckBox)
 
 APP_DIR = Path(__file__).resolve().parent
 SAM2_REPO = APP_DIR / "vendor" / "sam2"
@@ -62,8 +62,46 @@ EXPORT_FORMATS = {
 QUALITY_PRESETS = {
     "Faster": {"prores_bits": "4000", "vp9_crf": "30", "vp9_speed": "6", "x264_crf": "23", "x264_preset": "ultrafast"},
     "Balanced": {"prores_bits": "8000", "vp9_crf": "24", "vp9_speed": "4", "x264_crf": "18", "x264_preset": "veryfast"},
-    "Highest quality": {"prores_bits": "12000", "vp9_crf": "18", "vp9_speed": "2", "x264_crf": "17", "x264_preset": "slow"},
+    "Highest quality": {"prores_bits": "8192", "vp9_crf": "18", "vp9_speed": "2", "x264_crf": "17", "x264_preset": "slow"},
 }
+
+CLEANUP_MODES = {
+    "Preserve detail": "preserve",
+    "Fill tiny holes": "fill_holes",
+    "Remove small specks": "remove_specks",
+    "Fill holes + remove specks": "balanced",
+}
+
+
+def clean_alpha_mask(mask, cleanup_mode="preserve", feather_px=0):
+    alpha = np.squeeze(np.asarray(mask))
+    if alpha.dtype != np.uint8:
+        alpha = (alpha > 0).astype(np.uint8) * 255
+    elif alpha.max(initial=0) <= 1:
+        alpha = alpha * 255
+    alpha = np.ascontiguousarray(alpha, dtype=np.uint8)
+    binary = np.where(alpha >= 128, 255, 0).astype(np.uint8)
+    if cleanup_mode in ("fill_holes", "balanced"):
+        kernel_size = 5 if cleanup_mode == "balanced" else 3
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+        binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    if cleanup_mode in ("remove_specks", "balanced"):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        if count > 1:
+            minimum_area = max(4, int(binary.size * 0.00003))
+            kept_labels = [label for label in range(1, count) if stats[label, cv2.CC_STAT_AREA] >= minimum_area]
+            if not kept_labels:
+                kept_labels = [1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))]
+            kept = np.zeros_like(binary)
+            for label in kept_labels:
+                kept[labels == label] = 255
+            binary = kept
+    feather_px = max(0, min(8, int(feather_px)))
+    if feather_px:
+        sigma = max(0.5, feather_px / 2.0)
+        binary = cv2.GaussianBlur(binary, (0, 0), sigmaX=sigma, sigmaY=sigma,
+                                  borderType=cv2.BORDER_REPLICATE)
+    return binary
 
 
 def has_usable_h264_videotoolbox(ffmpeg):
@@ -78,7 +116,7 @@ def has_usable_h264_videotoolbox(ffmpeg):
         return False
 
 
-def publish_completed_export(handoff, output_path, fps, export_format):
+def publish_completed_export(handoff, output_path, fps, export_format, cleanup_mode="preserve", feather_px=0, box_prompt=None):
     output = Path(output_path).resolve()
     record = {
         "schema_version": 1,
@@ -92,6 +130,9 @@ def publish_completed_export(handoff, output_path, fps, export_format):
         "frame_rate": str(fps),
         "export_format": export_format,
         "alpha_codec": EXPORT_FORMATS[export_format]["alpha_codec"],
+        "mask_cleanup": cleanup_mode,
+        "edge_feather_px": int(feather_px),
+        "seed_box_prompt": None if box_prompt is None else [int(v) for v in box_prompt],
         "output_path": str(output),
     }
     manifest = output.with_suffix(".rotomate.json")
@@ -112,13 +153,15 @@ def publish_completed_export(handoff, output_path, fps, export_format):
 
 class FrameCanvas(QLabel):
     clicked = Signal(int, int, bool)
+    box_selected = Signal(int, int, int, int)
     def __init__(self):
         super().__init__()
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(640, 360)
         self.setStyleSheet("background:#202020;color:#ddd;border:1px solid #555")
         self.frame = None; self.mask = None; self.scale = 1.0; self.ox = self.oy = 0
-        self.positive = []; self.negative = []; self.overlay = True
+        self.positive = []; self.negative = []; self.box = None; self.box_mode = False
+        self.drag_start = None; self.drag_end = None; self.overlay = True
 
     def set_content(self, frame, mask=None):
         self.frame, self.mask = frame, mask
@@ -129,13 +172,19 @@ class FrameCanvas(QLabel):
             self.setText("Open a video to begin"); return
         view = self.frame.copy()
         if self.mask is not None and self.overlay:
-            m = self.mask > 0
-            color = view.copy(); color[m] = (70, 210, 80)
-            view = cv2.addWeighted(view, .68, color, .32, 0)
-            contours, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            matte = np.clip(self.mask.astype(np.float32) / 255.0, 0.0, 1.0)
+            blend = (matte * 0.32)[:, :, None]
+            color = np.empty_like(view); color[:] = (70, 210, 80)
+            view = np.clip(view.astype(np.float32) * (1.0 - blend) + color * blend, 0, 255).astype(np.uint8)
+            m = (matte >= 0.5).astype(np.uint8)
+            contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(view, contours, -1, (100, 255, 120), 2)
         for x,y in self.positive: cv2.circle(view, (x,y), 7, (0,255,0), -1)
         for x,y in self.negative: cv2.circle(view, (x,y), 7, (0,0,255), -1)
+        active_box = self.drag_end if self.drag_start is not None else self.box
+        if active_box is not None:
+            x1,y1,x2,y2 = active_box
+            cv2.rectangle(view, (x1,y1), (x2,y2), (255,180,30), 3)
         rgb = cv2.cvtColor(view, cv2.COLOR_BGR2RGB); h,w,ch = rgb.shape
         qimg = QImage(rgb.data,w,h,ch*w,QImage.Format.Format_RGB888).copy()
         pix = QPixmap.fromImage(qimg).scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -149,10 +198,30 @@ class FrameCanvas(QLabel):
 
     def mousePressEvent(self, e):
         if self.frame is None or e.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton): return
+        point = self._frame_point(e.position().x(), e.position().y())
+        if point is None: return
+        if self.box_mode and e.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = point; self.drag_end = point; self.render(); return
+        self.clicked.emit(point[0],point[1],e.button() == Qt.MouseButton.LeftButton)
+
+    def _frame_point(self, x, y):
         h,w = self.frame.shape[:2]
-        x = int((e.position().x()-self.ox)/self.scale); y = int((e.position().y()-self.oy)/self.scale)
-        if 0 <= x < w and 0 <= y < h:
-            self.clicked.emit(x,y,e.button() == Qt.MouseButton.LeftButton)
+        px = int((x-self.ox)/self.scale); py = int((y-self.oy)/self.scale)
+        return (max(0,min(w-1,px)),max(0,min(h-1,py))) if 0 <= px < w and 0 <= py < h else None
+
+    def mouseMoveEvent(self, e):
+        if self.drag_start is not None:
+            self.drag_end = self._frame_point(e.position().x(), e.position().y()) or self.drag_end
+            self.render()
+
+    def mouseReleaseEvent(self, e):
+        if self.drag_start is None or e.button() != Qt.MouseButton.LeftButton: return
+        end = self._frame_point(e.position().x(), e.position().y()) or self.drag_end
+        start = self.drag_start
+        self.drag_start = self.drag_end = None
+        if end and abs(end[0]-start[0]) >= 4 and abs(end[1]-start[1]) >= 4:
+            self.box_selected.emit(min(start[0],end[0]),min(start[1],end[1]),max(start[0],end[0]),max(start[1],end[1]))
+        self.render()
 
 
 class ExportCancelled(Exception):
@@ -163,11 +232,12 @@ class MaskWorker(QObject):
     done = Signal(int, object)
     failed = Signal(str)
 
-    def __init__(self, frame, positive, negative, index):
+    def __init__(self, frame, positive, negative, index, box=None):
         super().__init__()
         self.frame = frame.copy()
         self.positive = list(positive)
         self.negative = list(negative)
+        self.box = None if box is None else list(box)
         self.index = index
 
     def run(self):
@@ -184,9 +254,11 @@ class MaskWorker(QObject):
             predictor = SAM2ImagePredictor(model)
             with torch.inference_mode():
                 predictor.set_image(cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB))
-                points = np.array(self.positive + self.negative, dtype=np.float32)
+                points = np.asarray(self.positive + self.negative, dtype=np.float32).reshape(-1,2)
                 labels = np.array([1]*len(self.positive) + [0]*len(self.negative), dtype=np.int32)
-                masks, scores, _ = predictor.predict(point_coords=points, point_labels=labels, multimask_output=True)
+                kwargs = {"point_coords": points, "point_labels": labels, "multimask_output": True}
+                if self.box is not None: kwargs["box"] = np.asarray(self.box,dtype=np.float32)
+                masks, scores, _ = predictor.predict(**kwargs)
             self.done.emit(self.index, masks[int(np.argmax(scores))].astype(np.uint8)*255)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -198,13 +270,15 @@ class Worker(QObject):
     failed = Signal(str)
     cancelled = Signal()
     def __init__(self, video_path, out_path, range_start, range_end, seed_frame, positive, negative,
-                 corrections, preview_seconds, fps, fps_fraction, export_format="mov", quality="Balanced"):
+                 corrections, preview_seconds, fps, fps_fraction, export_format="mov", quality="Balanced",
+                 cleanup_mode="preserve", feather_px=0, seed_box=None):
         super().__init__()
         self.video_path=video_path; self.out_path=out_path
         self.range_start=int(range_start); self.range_end=int(range_end); self.seed_frame=int(seed_frame)
-        self.positive=positive; self.negative=negative; self.corrections=corrections
+        self.positive=positive; self.negative=negative; self.corrections=corrections; self.seed_box=seed_box
         self.preview_seconds=preview_seconds; self.fps=fps; self.fps_fraction=fps_fraction
         self.export_format=export_format; self.quality=quality
+        self.cleanup_mode=cleanup_mode; self.feather_px=max(0,min(8,int(feather_px)))
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -262,13 +336,14 @@ class Worker(QObject):
                 raise RuntimeError(f"Expected {max_frames} frames within the selected source in/out, decoded {nframes}.")
             self.progress.emit(12, f"Loading SAM 2 on {device.upper()} and initializing video…")
             state = predictor.init_state(video_path=str(frames_dir), offload_video_to_cpu=(device == "mps"))
-            if not self.positive:
-                raise RuntimeError("Add at least one green foreground point on the subject before tracking.")
-            points = np.array(self.positive+self.negative, dtype=np.float32)
+            if not self.positive and self.seed_box is None:
+                raise RuntimeError("Add a foreground point or draw a subject box before tracking.")
+            points = np.asarray(self.positive+self.negative, dtype=np.float32).reshape(-1,2)
             labels = np.array([1]*len(self.positive)+[0]*len(self.negative), dtype=np.int32)
             with torch.inference_mode():
                 _, obj_ids, masks = predictor.add_new_points_or_box(
-                    inference_state=state, frame_idx=seed_local, obj_id=1, points=points, labels=labels)
+                    inference_state=state, frame_idx=seed_local, obj_id=1, points=points, labels=labels,
+                    box=None if self.seed_box is None else np.asarray(self.seed_box,dtype=np.float32))
                 masks_dir = temp_root / "masks"
                 masks_dir.mkdir()
                 def save_mask(index, value):
@@ -285,12 +360,15 @@ class Worker(QObject):
                         if frame_idx == seed_local:
                             continue
                         if frame_idx in correction_local:
-                            pos, neg = correction_local[frame_idx]
-                            pts = np.array(pos+neg, dtype=np.float32)
+                            correction = correction_local[frame_idx]
+                            if len(correction) == 3: pos, neg, box = correction
+                            else: pos, neg = correction; box = None
+                            pts = np.asarray(pos+neg, dtype=np.float32).reshape(-1,2)
                             lbs = np.array([1]*len(pos)+[0]*len(neg), dtype=np.int32)
                             if len(pts):
                                 _, obj_ids2, masks2 = predictor.add_new_points_or_box(
-                                    inference_state=state, frame_idx=frame_idx, obj_id=1, points=pts, labels=lbs)
+                                    inference_state=state, frame_idx=frame_idx, obj_id=1, points=pts, labels=lbs,
+                                    box=None if box is None else np.asarray(box,dtype=np.float32))
                                 save_mask(frame_idx, self._pick_mask(masks2,obj_ids2,1))
                             else:
                                 save_mask(frame_idx, self._pick_mask(masks,obj_ids,1))
@@ -353,6 +431,7 @@ class Worker(QObject):
                             mask = (mask > 0).astype(np.uint8)*255
                         if mask.max() <= 1: mask = mask*255
                         alpha = cv2.resize(mask, (width,height), interpolation=cv2.INTER_NEAREST)
+                        alpha = clean_alpha_mask(alpha, self.cleanup_mode, self.feather_px)
                         bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
                         bgra[:,:,3] = alpha
                         if self.export_format == "mp4":
@@ -438,7 +517,9 @@ class RotoMate(QMainWindow):
         self.path=None; self.cap=None; self.count=0; self.index=0; self.frame=None; self.mask=None
         self.handoff=handoff; self.clip_source_in=0; self.clip_source_out=None
         self.default_output_path=None; self.source_fps=None; self.source_fps_fraction=None
-        self.positive=[]; self.negative=[]; self.corrections={}; self.worker_thread=None; self.worker=None
+        self.last_export_cleanup="preserve"; self.last_export_feather=0
+        self.last_export_box=None
+        self.positive=[]; self.negative=[]; self.box=None; self.corrections={}; self.worker_thread=None; self.worker=None
         self.undo_stack=[]
         self.busy=False; self.close_pending=False; self.task_kind=None
         self._build_ui()
@@ -471,12 +552,34 @@ class RotoMate(QMainWindow):
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_task)
         bar.addWidget(self.cancel_button)
-        main.addLayout(bar); self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); main.addWidget(self.canvas,stretch=1)
+        main.addLayout(bar)
+        matte_row=QHBoxLayout()
+        matte_row.addWidget(QLabel("Matte cleanup"))
+        self.cleanup_combo=QComboBox()
+        self.cleanup_combo.addItems(list(CLEANUP_MODES))
+        self.cleanup_combo.setCurrentText("Preserve detail")
+        self.cleanup_combo.setToolTip("Fill tiny holes or remove isolated mask specks. Preserve detail keeps the AI mask unchanged.")
+        matte_row.addWidget(self.cleanup_combo)
+        matte_row.addWidget(QLabel("Edge feather"))
+        self.feather_spin=QSpinBox()
+        self.feather_spin.setRange(0,8)
+        self.feather_spin.setSuffix(" px")
+        self.feather_spin.setToolTip("Soften the matte edge by up to 8 pixels. Start around 2–4 px; higher values soften more.")
+        matte_row.addWidget(self.feather_spin)
+        self.cleanup_combo.currentIndexChanged.connect(self._refresh_cleanup_preview)
+        self.feather_spin.valueChanged.connect(self._refresh_cleanup_preview)
+        matte_row.addStretch(1)
+        main.addLayout(matte_row)
+        self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); self.canvas.box_selected.connect(self.add_box); main.addWidget(self.canvas,stretch=1)
+        self.box_mode=QCheckBox("Draw subject box")
+        self.box_mode.setToolTip("Drag a rectangle around the subject. You can still add keep/remove points afterward.")
+        self.box_mode.toggled.connect(self.set_box_mode)
+        matte_row.addWidget(self.box_mode)
         row=QHBoxLayout(); self.frame_label=QLabel("Frame: —"); self.slider=QSlider(Qt.Orientation.Horizontal)
         self.slider.setMinimum(0); self.slider.setMaximum(0); self.slider.valueChanged.connect(self.seek)
         row.addWidget(self.frame_label); row.addWidget(self.slider,stretch=1); main.addLayout(row)
         self.progress=QProgressBar(); self.progress.setRange(0,100); self.progress.setValue(0); main.addWidget(self.progress)
-        self.status=QLabel("SAM 2 video segmentation. Left-click = keep (green); right-click = remove (red).")
+        self.status=QLabel("SAM 2 segmentation. Use points or draw a subject box; right-click marks areas to remove.")
         self.status.setWordWrap(True); main.addWidget(self.status)
         self.statusBar().showMessage("Ready. SAM 2 weights must be installed first.")
 
@@ -489,6 +592,7 @@ class RotoMate(QMainWindow):
             "mask": None if mask is None else mask.copy(),
             "positive": list(correction.get("positive", [])),
             "negative": list(correction.get("negative", [])),
+            "box": None if correction.get("box") is None else list(correction["box"]),
         }
 
     def _push_undo_state(self):
@@ -499,6 +603,7 @@ class RotoMate(QMainWindow):
             "index": self.index,
             "positive": list(self.positive),
             "negative": list(self.negative),
+            "box": None if self.box is None else list(self.box),
             "mask": None if self.mask is None else self.mask.copy(),
             "correction": correction,
         })
@@ -509,6 +614,15 @@ class RotoMate(QMainWindow):
     def _refresh_undo_button(self):
         if hasattr(self,"undo_button"):
             self.undo_button.setEnabled(bool(self.undo_stack))
+
+    def _refresh_cleanup_preview(self):
+        if self.frame is None:
+            return
+        preview_mask = None
+        if self.mask is not None:
+            mode = CLEANUP_MODES[self.cleanup_combo.currentText()]
+            preview_mask = clean_alpha_mask(self.mask, mode, self.feather_spin.value())
+        self.canvas.set_content(self.frame, preview_mask)
 
     def undo_last_action(self):
         if not self.undo_stack:
@@ -522,6 +636,7 @@ class RotoMate(QMainWindow):
         self.index=target_index
         self.positive=list(state["positive"])
         self.negative=list(state["negative"])
+        self.box=None if state.get("box") is None else list(state["box"])
         self.mask=None if state["mask"] is None else state["mask"].copy()
         if state["correction"] is None:
             self.corrections.pop(target_index,None)
@@ -529,8 +644,9 @@ class RotoMate(QMainWindow):
             self.corrections[target_index]=self._copy_correction(state["correction"])
         self.canvas.positive=self.positive
         self.canvas.negative=self.negative
+        self.canvas.box=self.box
         if self.frame is not None:
-            self.canvas.set_content(self.frame,self.mask)
+            self._refresh_cleanup_preview()
         self.frame_label.setText(f"Frame: {self.index+1}/{self.count}")
         self.status.setText(f"Undid the last edit on frame {self.index+1}.")
         self._refresh_undo_button()
@@ -591,10 +707,11 @@ class RotoMate(QMainWindow):
         if i < self.clip_source_in or i > self.clip_source_out:return
         c=cv2.VideoCapture(self.path);c.set(cv2.CAP_PROP_POS_FRAMES,int(i));ok,f=c.read();c.release()
         if not ok:return
-        self.index=int(i);self.frame=f;self.mask=None;self.positive=[];self.negative=[]
+        self.index=int(i);self.frame=f;self.mask=None;self.positive=[];self.negative=[];self.box=None
         if i in self.corrections:
             self.mask=self.corrections[i]["mask"].copy();self.positive=self.corrections[i]["positive"][:];self.negative=self.corrections[i]["negative"][:]
-        self.canvas.positive=self.positive;self.canvas.negative=self.negative;self.canvas.set_content(f,self.mask)
+            self.box=self.corrections[i].get("box")
+        self.canvas.positive=self.positive;self.canvas.negative=self.negative;self.canvas.box=self.box;self._refresh_cleanup_preview()
         self.frame_label.setText(f"Frame: {i+1}/{self.count}");self.status.setText("Left-click subject = foreground; right-click background = exclusion. Add several points if needed.")
 
     def seek(self,v):
@@ -604,7 +721,21 @@ class RotoMate(QMainWindow):
         if self.busy:return
         self._push_undo_state()
         (self.positive if pos else self.negative).append((x,y));self.canvas.positive=self.positive;self.canvas.negative=self.negative
-        self.canvas.set_content(self.frame,self.mask)
+        self._refresh_cleanup_preview()
+
+    def set_box_mode(self, enabled):
+        self.canvas.box_mode=bool(enabled)
+        self.canvas.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.status.setText("Drag a rectangle around the subject. Add green keep and red remove points afterward." if enabled
+                            else "Left-click subject = foreground; right-click background = exclusion.")
+
+    def add_box(self,x1,y1,x2,y2):
+        if self.busy:return
+        self._push_undo_state()
+        self.box=[int(x1),int(y1),int(x2),int(y2)]
+        self.canvas.box=self.box
+        self._refresh_cleanup_preview()
+        self.status.setText("Subject box set. Add foreground/background points if needed, then create the mask.")
 
     def set_busy(self, busy, kind=None):
         self.busy=busy
@@ -615,6 +746,10 @@ class RotoMate(QMainWindow):
         self.undo_button.setEnabled(not busy and bool(self.undo_stack))
         self.slider.setEnabled(not busy)
         self.canvas.setEnabled(not busy)
+        self.box_mode.setEnabled(not busy)
+        self.quality_combo.setEnabled(not busy)
+        self.cleanup_combo.setEnabled(not busy)
+        self.feather_spin.setEnabled(not busy)
         self.cancel_button.setEnabled(busy and kind == "export")
 
     def start_task(self, worker, kind):
@@ -647,8 +782,8 @@ class RotoMate(QMainWindow):
     def make_mask(self):
         if self.busy:return
         if self.frame is None: QMessageBox.information(self,"Open video","Open a video first.");return
-        if not self.positive: QMessageBox.information(self,"Add foreground point","Left-click inside the subject first.");return
-        worker=MaskWorker(self.frame,self.positive,self.negative,self.index)
+        if not self.positive and self.box is None: QMessageBox.information(self,"Select subject","Add a foreground point or draw a subject box first.");return
+        worker=MaskWorker(self.frame,self.positive,self.negative,self.index,self.box)
         worker.done.connect(self.mask_ready)
         self.status.setText("Creating AI mask. The first run may take longer.")
         self.start_task(worker,"mask")
@@ -657,34 +792,34 @@ class RotoMate(QMainWindow):
         if index != self.index:return
         self._push_undo_state()
         self.mask=mask
-        self.corrections[index]={"mask":mask.copy(),"positive":self.positive[:],"negative":self.negative[:]}
-        self.canvas.set_content(self.frame,self.mask)
+        self.corrections[index]={"mask":mask.copy(),"positive":self.positive[:],"negative":self.negative[:],"box":None if self.box is None else self.box[:]}
+        self._refresh_cleanup_preview()
         self.status.setText("AI mask created. Add more points to refine it or start tracking.")
 
     def save_correction(self):
         if self.mask is None:
             QMessageBox.information(self,"Create mask first","Click Create / Update AI Mask on this frame first.");return
         self._push_undo_state()
-        self.corrections[self.index]={"mask":self.mask.copy(),"positive":self.positive[:],"negative":self.negative[:]}
+        self.corrections[self.index]={"mask":self.mask.copy(),"positive":self.positive[:],"negative":self.negative[:],"box":None if self.box is None else self.box[:]}
         self.status.setText(f"Saved correction at frame {self.index+1}. Corrections: {len(self.corrections)}")
 
     def reset_points(self):
-        if not self.positive and not self.negative and self.mask is None and self.index not in self.corrections:
+        if not self.positive and not self.negative and self.box is None and self.mask is None and self.index not in self.corrections:
             return
         self._push_undo_state()
-        self.positive=[];self.negative=[];self.mask=None;self.canvas.positive=[];self.canvas.negative=[]
+        self.positive=[];self.negative=[];self.box=None;self.mask=None;self.canvas.positive=[];self.canvas.negative=[];self.canvas.box=None
         self.corrections.pop(self.index,None)
         if self.frame is not None:self.canvas.set_content(self.frame,None)
         self.status.setText("Points, mask, and saved correction cleared on this frame.")
 
     def toggle_overlay(self):
         self.canvas.overlay=not self.canvas.overlay
-        if self.frame is not None:self.canvas.set_content(self.frame,self.mask)
+        if self.frame is not None:self._refresh_cleanup_preview()
 
     def export(self):
         if self.busy:return
         if not self.path or self.frame is None: QMessageBox.information(self,"Open video","Open a video first.");return
-        if not self.positive: QMessageBox.information(self,"Select subject","Left-click inside the subject on the current frame before tracking.");return
+        if not self.positive and self.box is None: QMessageBox.information(self,"Select subject","Add a foreground point or draw a subject box before tracking.");return
         seconds=0
         if not self.handoff:
             seconds,ok=QInputDialog.getInt(self,"Export length","Enter 5 for a quick preview, or 0 for the selected source range.",5,0,3600,1)
@@ -710,8 +845,12 @@ class RotoMate(QMainWindow):
         if not fps or fps<=0:fps=24.0
         self.progress.setValue(0)
         worker=Worker(self.path,out,range_start,range_end,self.index,self.positive[:],self.negative[:],
-            {k:(v["positive"],v["negative"]) for k,v in self.corrections.items()},0,fps,
-            self.source_fps_fraction or Fraction(fps).limit_denominator(100000),export_format,self.quality_combo.currentText())
+            {k:(v["positive"],v["negative"],v.get("box")) for k,v in self.corrections.items()},0,fps,
+            self.source_fps_fraction or Fraction(fps).limit_denominator(100000),export_format,
+            self.quality_combo.currentText(),CLEANUP_MODES[self.cleanup_combo.currentText()],self.feather_spin.value(),self.box)
+        self.last_export_cleanup=worker.cleanup_mode
+        self.last_export_feather=worker.feather_px
+        self.last_export_box=None if self.box is None else self.box[:]
         worker.progress.connect(self.on_progress)
         worker.done.connect(self.on_done)
         worker.cancelled.connect(self.on_cancelled)
@@ -733,7 +872,8 @@ class RotoMate(QMainWindow):
         try:
             if self.handoff:
                 export_format=Path(path).suffix.lower().lstrip(".")
-                manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction,export_format)
+                manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction,export_format,
+                                                  self.last_export_cleanup,self.last_export_feather,self.last_export_box)
                 detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export to add it to Resolve's Media Pool. The timeline will stay unchanged.\n\nExport record: {manifest}"
             else:
                 detail="\n\nInspect the output before using it in a final edit."

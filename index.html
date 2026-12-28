@@ -3,22 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RotoMate — Video rotoscoping</title>
+<meta name="description" content="RotoMate 1.2 is a macOS video rotoscoping app for standalone clips and DaVinci Resolve, with SAM 2.1, box-guided selection, adjustable edge feathering, and transparent exports.">
+<title>RotoMate 1.2 — Video rotoscoping</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#10131b;color:#e8ecf5;font:17px/1.6 system-ui,sans-serif}main{max-width:920px;margin:auto;padding:80px 24px}small{color:#67e8c5;letter-spacing:.18em;font-weight:700}h1{font-size:clamp(48px,9vw,90px);line-height:1.05;letter-spacing:-.06em;margin:16px 0}p{max-width:660px;color:#b9c4d7}section{border-top:1px solid #343b4a;margin-top:48px;padding-top:24px}a{color:#67e8c5}code{background:#232a37;padding:3px 7px;border-radius:5px}.tag{display:inline-block;border:1px solid #343b4a;border-radius:30px;padding:4px 14px;margin:8px 8px 0 0;font-size:14px}
+:root{color-scheme:dark;--bg:#0d1118;--panel:#151c27;--text:#edf3fa;--muted:#a9b6c7;--accent:#75e3c5;--line:#2a3544}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -10%,#26374a 0,#0d1118 52%);color:var(--text);font:16px/1.65 system-ui,-apple-system,sans-serif}main{width:min(940px,100%);margin:auto;padding:72px 24px 88px}header{max-width:740px}small{color:var(--accent);letter-spacing:.18em;font-weight:750}h1{font-size:clamp(52px,10vw,92px);line-height:.98;letter-spacing:-.065em;margin:18px 0}p{color:var(--muted);max-width:700px}.lead{font-size:20px}.tags{display:flex;flex-wrap:wrap;gap:9px;margin:26px 0}.tag{border:1px solid var(--line);border-radius:999px;padding:5px 13px;color:#d3e1ee;font-size:14px}.actions{display:flex;flex-wrap:wrap;gap:12px;margin:30px 0 44px}.button{display:inline-block;text-decoration:none;font-weight:700;padding:12px 19px;border-radius:12px;background:var(--accent);color:#0a1715}.button.secondary{background:var(--panel);border:1px solid var(--line);color:var(--text)}section{border-top:1px solid var(--line);padding-top:26px;margin-top:30px}h2{font-size:25px;letter-spacing:-.025em;margin:0 0 8px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px}.card h3{margin:0 0 4px;font-size:17px}.card p{margin:0;font-size:14px}.steps{padding-left:21px;color:var(--muted)}a{color:var(--accent)}footer{margin-top:36px;color:var(--muted);font-size:13px}
 </style>
-<style>.actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:26px}.actions a{display:inline-block;padding:10px 18px;border:1px solid #67e8c5;border-radius:8px;text-decoration:none}.actions a:first-child{background:#67e8c5;color:#10131b;font-weight:700}</style>
 </head>
 <body><main>
-<small>VERSION 1.1 · OPEN SOURCE</small>
+<header>
+<small>OPEN SOURCE · VERSION 1.2</small>
 <h1>RotoMate</h1>
-<p>AI-assisted video rotoscoping for macOS. Track a subject with SAM 2.1 and export transparent ProRes MOV or VP9 WebM, or H.264 MP4 with a black background.</p>
-<span class="tag">macOS</span><span class="tag">DaVinci Resolve</span><span class="tag">SAM 2.1</span>
-<div class="actions"><a href="https://github.com/vignanreddy8807/RotoMate/raw/refs/heads/main/RotoMate-source.zip">Download source</a><a href="https://github.com/vignanreddy8807/RotoMate">GitHub repository</a></div>
-<section><h2>How it works</h2>
-<p>Select a timeline clip, mark the subject with foreground and background points, preview the mask, then track and export. Import the result into Resolve and align it above the source clip.</p></section>
-<section><h2>Get started</h2>
-<p>Download and extract the archive, then double-click <code>Install RotoMate.command</code>. It installs Python and FFmpeg if needed, prepares the SAM 2 model, and adds RotoMate to Resolve. Resolve integration requires version 21.0.4 or later.</p></section>
-<section><h2>Project notes</h2>
-<p>Review the matte and frame alignment before using an export in a final edit. SAM 2 is developed by <a href="https://github.com/facebookresearch/sam2">Meta</a>. DaVinci Resolve is a Blackmagic Design product.</p></section>
+<p class="lead">AI-assisted rotoscoping for macOS and DaVinci Resolve. Guide SAM 2.1 with a subject box and foreground/background points, soften hard edges, then export a transparent clip.</p>
+<div class="tags"><span class="tag">macOS</span><span class="tag">DaVinci Resolve</span><span class="tag">SAM 2.1</span><span class="tag">ProRes 4444</span><span class="tag">WebM alpha</span></div>
+<div class="actions"><a class="button" href="RotoMate-source.zip">Download RotoMate 1.2</a><a class="button secondary" href="VERIFICATION.md">See verification notes</a></div>
+</header>
+<section><h2>What’s new in 1.2</h2><div class="grid">
+<article class="card"><h3>Box-guided selection</h3><p>Draw a rectangle around the subject to help SAM 2 follow the full person through the shot.</p></article>
+<article class="card"><h3>More natural edges</h3><p>Adjust edge feather from 0 to 8 px and clean small specks or tiny holes in the matte.</p></article>
+<article class="card"><h3>Three export formats</h3><p>Choose ProRes 4444 MOV or VP9 WebM with alpha, or H.264 MP4 on a black background.</p></article>
+</div></section>
+<section><h2>Install</h2><ol class="steps"><li>Download and extract the source package.</li><li>Double-click <code>Install RotoMate.command</code>.</li><li>Restart DaVinci Resolve, then use <code>Workspace → Scripts → Utility → RotoMate Selected Clip</code>.</li></ol><p>The installer prepares the app, Python environment, FFmpeg, SAM 2.1 model weights, and Resolve menu commands.</p></section>
+<section><h2>Use it</h2><p>Select a normal-speed timeline clip, draw a box around the subject, add keep/remove points where needed, preview the matte, and export. Import the result into Resolve and align it above the source clip.</p></section>
+<section><h2>Tested workflow</h2><p>Smoke checks cover SAM 2 tracking, UI preview and corrections, ProRes/WebM/MP4 export, cancellation, and Resolve handoff. Verification notes list the exact sample footage and remaining limitations.</p></section>
+<footer>RotoMate-specific code is MIT licensed. Meta SAM 2 retains its included license. DaVinci Resolve is a Blackmagic Design product; RotoMate is independent.</footer>
 </main></body></html>
