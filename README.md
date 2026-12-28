@@ -1,23 +1,60 @@
-# RotoMate
+# RotoMate 1.0
 
-Experimental AI-assisted video rotoscoping for macOS and DaVinci Resolve, powered by Meta SAM 2.1.
+[Download the complete RotoMate package](RotoMate-source.zip) to get the Mac launcher, all source files, Resolve integration and setup scripts. The Python application source is also visible in this repository.
 
-## Download and install
+RotoMate is a macOS video rotoscoping application for standalone clips and DaVinci Resolve. Mark a subject with foreground and background points, preview the mask, track it through a clip, and export a ProRes 4444 movie with alpha.
 
-Download **RotoMate-source.zip** from this repository and extract it. The archive contains the complete source tree, including the Resolve scripts, setup tools, and third-party notices.
+## Install
 
-Open Terminal in the extracted RotoMate folder and run `./setup_macos.sh`. You need Python 3.12, FFmpeg, internet access, and several GB of free space. Setup downloads the SAM 2.1 small checkpoint from Meta and installs dependencies.
+The included launcher was built for Apple Silicon. You need macOS, Python 3.12, FFmpeg and FFprobe, internet access, and several GB of free space. Resolve integration requires DaVinci Resolve 21.0.4 or later.
 
-Run `.venv/bin/python rotomate_sam2.py` for standalone use. For Resolve integration, run `./"Install RotoMate Resolve.command"` and restart Resolve 21.0.4 or later. Select a normal-speed clip and use Workspace → Scripts → Utility → RotoMate Selected Clip.
+1. Extract the complete archive to a permanent folder. Keep the project files together.
+2. Install Python 3.12 and FFmpeg if needed. With Homebrew, run `brew install python@3.12 ffmpeg`.
+3. Open Terminal in the extracted RotoMate folder and run `./setup_macos.sh`. Setup installs the local Python environment and downloads Meta's SAM 2.1 small checkpoint.
+4. For standalone use, double-click `RotoMate.app` if included, or run `.venv/bin/python rotomate_sam2.py`.
+5. For Resolve, run `./"Install RotoMate Resolve.command"`, then restart Resolve. Keep the project in its installed location. Rerun the installer if you move it.
 
-## Limitations
+If the app launcher needs rebuilding, run `./build_macos_app.sh` with Apple's command-line developer tools installed. The launcher uses the adjacent Python environment and source files.
 
-This is experimental software. Variable-frame-rate and ambiguous retimed clips are unsupported. Test a short clip in Resolve before using the output in a final edit.
+## Use with Resolve
 
-## Source and licenses
+1. Select one normal-speed video clip in a timeline.
+2. Choose **Workspace → Scripts → Utility → RotoMate Selected Clip**.
+3. Left-click the subject to add green foreground points. Right-click unwanted areas to add red background points.
+4. Choose **Create / Update AI Mask** to preview the result. Add points and update as needed. Move to other frames to create corrections. Use Undo to reverse edits.
+5. Choose **AI Track + Export** and select a new MOV output path. You can cancel an active export. Keep enough free disk space for temporary frames.
+6. In Resolve choose **Workspace → Scripts → Utility → RotoMate Import Latest Export**. Place the imported clip above the source and align its start. The importer leaves the timeline unchanged.
 
-The complete editable source is in the ZIP. RotoMate-specific code is MIT licensed. SAM 2 is distributed under the licenses included in `vendor/sam2` in the archive. Model weights are downloaded from Meta during setup. DaVinci Resolve is a Blackmagic Design product. This project is independent.
+## Standalone use
 
-## Project page
+Choose **Open Video**, mark the subject, preview the mask, then choose **AI Track + Export**. Choose five seconds for a preview or zero for the complete source range.
 
-The root `index.html` is a static project landing page that can be hosted with GitHub Pages.
+## Supported workflow and limits
+
+Use constant-frame-rate footage with a stable source-to-timeline mapping. Retimed, compound, multicam and variable-frame-rate clips may require rendering a constant-frame-rate source copy first. Output contains RGB and alpha without audio. Tracking quality varies with occlusion, motion, scene cuts and subject visibility. Review the matte and frame alignment before final delivery.
+
+## Verification
+
+The release workflow was tested with a real SAM 2 CPU inference and ProRes alpha export on synthetic footage, an asynchronous mask preview with undo, and mocked Resolve frame mapping. Live Resolve timeline integration and other Mac configurations still require verification on the target installation.
+
+Run the checks after setup.
+
+```sh
+.venv/bin/python tests/smoke_render.py
+.venv/bin/python tests/smoke_ui.py
+.venv/bin/python tests/test_cancel.py
+python3 tests/run_resolve_tests.py
+```
+
+The last test uses LuaJIT from the installed Resolve application. Set `ROTOMATE_LUA_LIBRARY` if it lives elsewhere.
+
+## Troubleshooting
+
+- If Resolve cannot find RotoMate, rerun the Resolve installer from the project folder and restart Resolve.
+- If setup cannot find Python or FFmpeg, confirm `python3.12 --version` and `ffprobe -version` work in Terminal.
+- CPU processing can take longer when Metal acceleration is unavailable.
+- Resolve launch logs are stored in `~/Movies/RotoMate/Handoffs`. Export records are stored in `~/Movies/RotoMate/Exports`.
+
+## License and attribution
+
+RotoMate-specific code is MIT licensed. Meta SAM 2 retains the licenses in `vendor/sam2`. Model weights are downloaded separately from Meta. DaVinci Resolve is a Blackmagic Design product. RotoMate is independent.
