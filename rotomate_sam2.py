@@ -4,7 +4,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from PySide6.QtCore import Qt, QObject, Signal, QThread
+from PySide6.QtCore import Qt, QObject, Signal, QThread, QTimer
 from PySide6.QtGui import QImage, QPixmap, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QFileDialog, QInputDialog,
     QHBoxLayout, QVBoxLayout, QMessageBox, QSlider, QProgressBar, QComboBox)
@@ -372,6 +372,26 @@ class RotoMate(QMainWindow):
         self._build_ui()
         if self.handoff:
             self.open_handoff()
+        self.handoff_file=Path.home()/"Movies"/"RotoMate"/"Handoffs"/"selected-clip.json"
+        self.handoff_stamp=self._handoff_stamp()
+        self.handoff_timer=QTimer(self)
+        self.handoff_timer.timeout.connect(self._check_handoff)
+        self.handoff_timer.start(1000)
+
+    def _handoff_stamp(self):
+        try:
+            stat=self.handoff_file.stat()
+            return (stat.st_mtime_ns,stat.st_size)
+        except OSError:
+            return None
+
+    def _check_handoff(self):
+        stamp=self._handoff_stamp()
+        if stamp and stamp != self.handoff_stamp and not self.busy:
+            self.handoff_stamp=stamp
+            self.load_resolve_clip()
+            self.raise_()
+            self.activateWindow()
 
     def _build_ui(self):
         root=QWidget(); self.setCentralWidget(root); main=QVBoxLayout(root); bar=QHBoxLayout()
@@ -389,11 +409,16 @@ class RotoMate(QMainWindow):
                          ("Save Correction",self.save_correction),("AI Track + Export",self.export),
                          ("Reset Points",self.reset_points),("Toggle Overlay",self.toggle_overlay)]:
             b=QPushButton(label); b.clicked.connect(fn); bar.addWidget(b)
+        resolve_bar=QHBoxLayout()
+        paste_button=QPushButton("Load Resolve Clip")
+        paste_button.clicked.connect(self.load_resolve_clip)
+        resolve_bar.addWidget(paste_button)
+        resolve_bar.addStretch()
         self.cancel_button=QPushButton("Cancel task")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel_task)
         bar.addWidget(self.cancel_button)
-        main.addLayout(bar); self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); main.addWidget(self.canvas,stretch=1)
+        main.addLayout(bar); main.addLayout(resolve_bar); self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); main.addWidget(self.canvas,stretch=1)
         row=QHBoxLayout(); self.frame_label=QLabel("Frame: —"); self.slider=QSlider(Qt.Orientation.Horizontal)
         self.slider.setMinimum(0); self.slider.setMaximum(0); self.slider.valueChanged.connect(self.seek)
         row.addWidget(self.frame_label); row.addWidget(self.slider,stretch=1); main.addLayout(row)
@@ -465,6 +490,24 @@ class RotoMate(QMainWindow):
         self.clip_source_in=0;self.clip_source_out=None
         self.load_video(p)
 
+    def load_resolve_clip(self):
+        if self.busy:
+            return
+        try:
+            handoff_path=self.handoff_file
+            data=json.loads(handoff_path.read_text(encoding="utf-8"))
+            if data.get("error"):
+                raise ValueError(data["error"])
+            if not isinstance(data,dict) or not Path(data["media_path"]).is_file():
+                raise ValueError("The source file cannot be found. Relink it in Resolve first.")
+            if self.frame is not None and (self.positive or self.negative or self.corrections):
+                if QMessageBox.question(self,"Open Resolve clip","Replace the current clip and its unsaved corrections?") != QMessageBox.StandardButton.Yes:
+                    return
+            self.handoff=data
+            self.open_handoff()
+        except (KeyError,ValueError,TypeError,OSError) as exc:
+            QMessageBox.warning(self,"Resolve clip",str(exc))
+
     def open_handoff(self):
         try:
             data=self.handoff
@@ -475,7 +518,8 @@ class RotoMate(QMainWindow):
             self.clip_source_out=int(data["source_end_frame_inclusive"])
             if self.clip_source_out-self.clip_source_in+1 != int(data["source_frame_count"]):
                 raise RuntimeError("The Resolve handoff frame count does not match its source in/out range.")
-            self.default_output_path=data.get("default_output_path")
+            stem=Path(data["media_path"]).stem
+            self.default_output_path=data.get("default_output_path") or str(Path.home()/"Movies"/"RotoMate"/"Exports"/(stem+"_RotoMate.mov"))
             self.load_video(data["media_path"])
         except Exception as e:
             QMessageBox.critical(self,"Resolve handoff failed",str(e))
@@ -645,7 +689,7 @@ class RotoMate(QMainWindow):
         try:
             if self.handoff:
                 manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction)
-                detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export to add it to Resolve's Media Pool. The timeline will stay unchanged.\n\nExport record: {manifest}"
+                detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export in Resolve.\n\nExport record: {manifest}"
             else:
                 detail="\n\nInspect the output before using it in a final edit."
             QMessageBox.information(self,"Export complete",f"Saved transparent ProRes 4444 MOV:\n{path}{detail}")
@@ -675,9 +719,13 @@ def main():
     app.setApplicationName("RotoMate")
     app.setApplicationVersion("1.0.0")
     try:
-        handoff=json.loads(Path(args.handoff).read_text(encoding="utf-8")) if args.handoff else None
+        selected=Path.home()/"Movies"/"RotoMate"/"Handoffs"/"selected-clip.json"
+        handoff_file=Path(args.handoff) if args.handoff else (selected if selected.is_file() else None)
+        handoff=json.loads(handoff_file.read_text(encoding="utf-8")) if handoff_file else None
         if handoff is not None and not isinstance(handoff, dict):
             raise ValueError("The handoff must contain a JSON object.")
+        if handoff and handoff.get("error"):
+            raise ValueError(handoff["error"])
     except (OSError, ValueError) as exc:
         QMessageBox.critical(None, "Cannot open Resolve handoff", str(exc))
         return 1
