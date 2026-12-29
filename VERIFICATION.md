@@ -1,10 +1,10 @@
-# RotoMate 1.2 verification
+# RotoMate 1.3 verification
 
 Checked on macOS on 2026-12-28.
 
 ## Passed checks
 
-- Matte cleanup: preserve detail, fill tiny holes, remove small specks, combined cleanup, and 0–8 px feathering.
+- Matte cleanup: preserve detail, fill tiny holes, remove small specks, combined cleanup, 0–8 px feathering, and optional 0–2 px edge inset. The inset is disabled by default and can trim fine hair.
 - SAM 2 tracking and three-frame exports to ProRes 4444 MOV with alpha, VP9 WebM with alpha, and H.264 MP4 composited onto black.
 - SAM 2 point-only and box-only prompt paths in preview and multi-frame export.
 - Qt mask preview, box drawing state, cleanup controls, and undo.
@@ -36,3 +36,11 @@ The MOV master and a compact park composite preview are available in the workspa
 - The one-command installer passes shell syntax checks, but was not run end-to-end in this verification because it installs system-wide Resolve menu scripts and requests administrator access.
 - WebM and MP4 import were not live-tested in Resolve. The live Resolve checks covered the ProRes workflow.
 - SAM 2 emitted a warning because its optional native connected-component extension is unavailable in this environment. Tracking and all three format exports completed; RotoMate's cleanup uses OpenCV.
+
+## 1.3 edge inset and gallery
+
+Added an opt-in 0–2 px matte inset with live preview and export support. A synthetic matte check confirms that 1 px removes the boundary while leaving the interior intact; default settings leave the original matte unchanged. This tests the image operation, not an AI rerender of the runner footage. The inset is a fringe-reduction control with a detail tradeoff, not a guaranteed hair fix.
+
+The [test gallery](docs/gallery/index.html) includes the existing runner and walker composite renders, still frames, export settings, and review notes. These are the same 1.2 ProRes alpha renders; the new inset has not been applied to those gallery exports. The app preview updates when cleanup, feather or inset is changed so users can compare before rendering.
+
+Current verification after the 1.3 code change: synthetic MOV, WebM and MP4 exports passed; synthetic inset assertions passed; the asynchronous UI check passed for point and box prompts, cleanup preview and undo. The real-footage files shown in the gallery were rendered with 1.2 and feather only, so no claim is made that the 1.3 inset improves those footage edges.

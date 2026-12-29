@@ -73,7 +73,7 @@ CLEANUP_MODES = {
 }
 
 
-def clean_alpha_mask(mask, cleanup_mode="preserve", feather_px=0):
+def clean_alpha_mask(mask, cleanup_mode="preserve", feather_px=0, edge_inset_px=0):
     alpha = np.squeeze(np.asarray(mask))
     if alpha.dtype != np.uint8:
         alpha = (alpha > 0).astype(np.uint8) * 255
@@ -96,6 +96,11 @@ def clean_alpha_mask(mask, cleanup_mode="preserve", feather_px=0):
             for label in kept_labels:
                 kept[labels == label] = 255
             binary = kept
+    edge_inset_px = max(0, min(2, int(edge_inset_px)))
+    if edge_inset_px:
+        size = edge_inset_px * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+        binary = cv2.erode(binary, kernel, iterations=1)
     feather_px = max(0, min(8, int(feather_px)))
     if feather_px:
         sigma = max(0.5, feather_px / 2.0)
@@ -116,7 +121,7 @@ def has_usable_h264_videotoolbox(ffmpeg):
         return False
 
 
-def publish_completed_export(handoff, output_path, fps, export_format, cleanup_mode="preserve", feather_px=0, box_prompt=None):
+def publish_completed_export(handoff, output_path, fps, export_format, cleanup_mode="preserve", feather_px=0, box_prompt=None, edge_inset_px=0):
     output = Path(output_path).resolve()
     record = {
         "schema_version": 1,
@@ -132,6 +137,7 @@ def publish_completed_export(handoff, output_path, fps, export_format, cleanup_m
         "alpha_codec": EXPORT_FORMATS[export_format]["alpha_codec"],
         "mask_cleanup": cleanup_mode,
         "edge_feather_px": int(feather_px),
+        "edge_inset_px": int(edge_inset_px),
         "seed_box_prompt": None if box_prompt is None else [int(v) for v in box_prompt],
         "output_path": str(output),
     }
@@ -271,7 +277,7 @@ class Worker(QObject):
     cancelled = Signal()
     def __init__(self, video_path, out_path, range_start, range_end, seed_frame, positive, negative,
                  corrections, preview_seconds, fps, fps_fraction, export_format="mov", quality="Balanced",
-                 cleanup_mode="preserve", feather_px=0, seed_box=None):
+                 cleanup_mode="preserve", feather_px=0, seed_box=None, edge_inset_px=0):
         super().__init__()
         self.video_path=video_path; self.out_path=out_path
         self.range_start=int(range_start); self.range_end=int(range_end); self.seed_frame=int(seed_frame)
@@ -279,6 +285,7 @@ class Worker(QObject):
         self.preview_seconds=preview_seconds; self.fps=fps; self.fps_fraction=fps_fraction
         self.export_format=export_format; self.quality=quality
         self.cleanup_mode=cleanup_mode; self.feather_px=max(0,min(8,int(feather_px)))
+        self.edge_inset_px=max(0,min(2,int(edge_inset_px)))
         self.cancel_event = threading.Event()
 
     def cancel(self):
@@ -431,7 +438,7 @@ class Worker(QObject):
                             mask = (mask > 0).astype(np.uint8)*255
                         if mask.max() <= 1: mask = mask*255
                         alpha = cv2.resize(mask, (width,height), interpolation=cv2.INTER_NEAREST)
-                        alpha = clean_alpha_mask(alpha, self.cleanup_mode, self.feather_px)
+                        alpha = clean_alpha_mask(alpha, self.cleanup_mode, self.feather_px, self.edge_inset_px)
                         bgra = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
                         bgra[:,:,3] = alpha
                         if self.export_format == "mp4":
@@ -517,7 +524,7 @@ class RotoMate(QMainWindow):
         self.path=None; self.cap=None; self.count=0; self.index=0; self.frame=None; self.mask=None
         self.handoff=handoff; self.clip_source_in=0; self.clip_source_out=None
         self.default_output_path=None; self.source_fps=None; self.source_fps_fraction=None
-        self.last_export_cleanup="preserve"; self.last_export_feather=0
+        self.last_export_cleanup="preserve"; self.last_export_feather=0; self.last_export_inset=0
         self.last_export_box=None
         self.positive=[]; self.negative=[]; self.box=None; self.corrections={}; self.worker_thread=None; self.worker=None
         self.undo_stack=[]
@@ -566,8 +573,13 @@ class RotoMate(QMainWindow):
         self.feather_spin.setSuffix(" px")
         self.feather_spin.setToolTip("Soften the matte edge by up to 8 pixels. Start around 2–4 px; higher values soften more.")
         matte_row.addWidget(self.feather_spin)
+        matte_row.addWidget(QLabel("Edge inset"))
+        self.inset_spin=QSpinBox(); self.inset_spin.setRange(0,2); self.inset_spin.setSuffix(" px")
+        self.inset_spin.setToolTip("Shrink the matte edge slightly to reduce bright background fringes. Start at 0; 1–2 px can remove fine hair detail.")
+        matte_row.addWidget(self.inset_spin)
         self.cleanup_combo.currentIndexChanged.connect(self._refresh_cleanup_preview)
         self.feather_spin.valueChanged.connect(self._refresh_cleanup_preview)
+        self.inset_spin.valueChanged.connect(self._refresh_cleanup_preview)
         matte_row.addStretch(1)
         main.addLayout(matte_row)
         self.canvas=FrameCanvas(); self.canvas.clicked.connect(self.add_point); self.canvas.box_selected.connect(self.add_box); main.addWidget(self.canvas,stretch=1)
@@ -621,7 +633,7 @@ class RotoMate(QMainWindow):
         preview_mask = None
         if self.mask is not None:
             mode = CLEANUP_MODES[self.cleanup_combo.currentText()]
-            preview_mask = clean_alpha_mask(self.mask, mode, self.feather_spin.value())
+            preview_mask = clean_alpha_mask(self.mask, mode, self.feather_spin.value(), self.inset_spin.value())
         self.canvas.set_content(self.frame, preview_mask)
 
     def undo_last_action(self):
@@ -750,6 +762,7 @@ class RotoMate(QMainWindow):
         self.quality_combo.setEnabled(not busy)
         self.cleanup_combo.setEnabled(not busy)
         self.feather_spin.setEnabled(not busy)
+        self.inset_spin.setEnabled(not busy)
         self.cancel_button.setEnabled(busy and kind == "export")
 
     def start_task(self, worker, kind):
@@ -847,9 +860,11 @@ class RotoMate(QMainWindow):
         worker=Worker(self.path,out,range_start,range_end,self.index,self.positive[:],self.negative[:],
             {k:(v["positive"],v["negative"],v.get("box")) for k,v in self.corrections.items()},0,fps,
             self.source_fps_fraction or Fraction(fps).limit_denominator(100000),export_format,
-            self.quality_combo.currentText(),CLEANUP_MODES[self.cleanup_combo.currentText()],self.feather_spin.value(),self.box)
+            self.quality_combo.currentText(),CLEANUP_MODES[self.cleanup_combo.currentText()],self.feather_spin.value(),self.box,
+            self.inset_spin.value())
         self.last_export_cleanup=worker.cleanup_mode
         self.last_export_feather=worker.feather_px
+        self.last_export_inset=worker.edge_inset_px
         self.last_export_box=None if self.box is None else self.box[:]
         worker.progress.connect(self.on_progress)
         worker.done.connect(self.on_done)
@@ -873,7 +888,8 @@ class RotoMate(QMainWindow):
             if self.handoff:
                 export_format=Path(path).suffix.lower().lstrip(".")
                 manifest=publish_completed_export(self.handoff,path,self.source_fps_fraction,export_format,
-                                                  self.last_export_cleanup,self.last_export_feather,self.last_export_box)
+                                                  self.last_export_cleanup,self.last_export_feather,self.last_export_box,
+                                                  self.last_export_inset)
                 detail=f"\n\nRun Workspace > Scripts > Utility > RotoMate Import Latest Export to add it to Resolve's Media Pool. The timeline will stay unchanged.\n\nExport record: {manifest}"
             else:
                 detail="\n\nInspect the output before using it in a final edit."
